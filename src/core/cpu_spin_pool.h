@@ -1,3 +1,4 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 #pragma once
 
 // CPU workers for routed experts computed on the host while the GPU runs (every MoE family's
@@ -154,6 +155,7 @@ public:
         // A claim runs a job only when the run size names the ticket's generation.
         job_.size.store(generation << 32 | count, std::memory_order_release);
         ticket_.store(generation << 32, std::memory_order_release);
+        if (desk_) { desk_->open.store(generation, std::memory_order_release); }
         {
             std::lock_guard lock(mutex_);
             wake_line_.posted.store(generation, std::memory_order_release);
@@ -174,7 +176,20 @@ public:
     }
 
 private:
-    void drain();
+    // NINFER_CPU_AIDE: where a pinned pool shows the others that a run still has unclaimed jobs.
+    // Desks outlive the pools; a visitor counts itself in before it reads `pool`.
+    struct alignas(64) Desk {
+        std::atomic<std::uint64_t> open{0}; // the run with unclaimed jobs, or 0
+        alignas(64) std::atomic<CpuSpinPool*> pool{nullptr};
+        alignas(64) std::atomic<int> visiting{0};
+    };
+    static constexpr int kDesks = 4;
+    static Desk desks_[kDesks];
+    Desk* desk_ = nullptr;
+    // One round of jobs for another pool while this one has none (`seen`: its last run).
+    bool help(std::uint64_t seen);
+    // `idle`: null, or the pool whose new run ends this visit.
+    void drain(const CpuSpinPool* idle = nullptr, std::uint64_t seen = 0);
     // Adds a part's `ran` jobs of the run `size` names; the part that ends the run stamps it.
     void finish(std::uint64_t size, std::size_t ran);
     void work(int cpu);

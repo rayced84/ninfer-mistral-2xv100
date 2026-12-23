@@ -1,3 +1,4 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 #pragma once
 
 // The routed experts of a decode or verification call computed on CPU threads from the stored
@@ -5,10 +6,14 @@
 // each of its pairs the CPU gives the row of products the GPU's narrow_kernel gives, bit for bit
 // (cpu_rows.h, activation.h), so no split of a call's misses changes a result.
 
+#include "core/cpu_spin_pool.h"
 #include "core/expert_delivery.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace ninfer::models::mistral5 {
@@ -42,7 +47,17 @@ private:
     int latent_, width_, routes_;
     ops::GgufCpuBackend backend_;
     std::vector<Group> groups_;
-    std::vector<float> inputs_, middle_, rows_;
+    std::vector<float> inputs_, middle_, ready_, rows_; // ready_: middle_ copied by one thread
+    // An expert's up rows not yet computed, a cache line each.
+    struct alignas(64) Left {
+        std::atomic<int> rows{0};
+    };
+    std::vector<std::uint16_t> middle16_;
+    std::vector<RowPart> parts_;
+    std::vector<RowTask> tasks_;
+    std::unique_ptr<Left[]> left_;
+    std::size_t left_size_ = 0;
+    std::uint64_t serial_  = 0; // calls computed in one run
 };
 
 } // namespace ninfer::models::mistral5

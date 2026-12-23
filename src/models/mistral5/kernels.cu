@@ -1,3 +1,4 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 #include "models/mistral5/kv_rows.cuh"
 #include "core/arena.h"
 #include "core/paged_kv_view.h"
@@ -10,6 +11,7 @@
 #include "ops/common/device_tier.h"
 #include "ops/linear/sm70/sm70_gemm.cuh"
 
+#include <cstdlib>
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -66,14 +68,28 @@ __global__ void embed_kernel(const int* ids, Weight embedding, float* residual) 
     }
 }
 
+// A read's weights, loaded with the kernel's other inputs rather than after its stores.
+template <class G>
+struct ReadInputs {
+    float logit[3];
+    float4 norm[kTurns<G>];
+    __device__ __forceinline__ void load(const Read& read) {
+#pragma unroll
+        for (int s = 0; s < 3; ++s) { logit[s] = get(read.logit, s); }
+#pragma unroll
+        for (int j = 0; j < kTurns<G>; ++j) {
+            norm[j] = quad(static_cast<const B*>(read.norm), j * G::threads + threadIdx.x);
+        }
+    }
+};
+
 // One read of a token's streams `v` (Read).
 template <class G>
-__device__ __forceinline__ void take(const Read& read, const float4 (&v)[3][kTurns<G>],
-                                     std::int64_t pos) {
+__device__ __forceinline__ void take(const Read& read, const ReadInputs<G>& in,
+                                     const float4 (&v)[3][kTurns<G>], std::int64_t pos) {
     constexpr int hidden = G::hidden, T = G::threads, turns = kTurns<G>;
     auto* y          = reinterpret_cast<uint2*>(read.out + pos);
-    const float w[3] = {sigmoid(get(read.logit, 0)), sigmoid(get(read.logit, 1)),
-                        sigmoid(get(read.logit, 2))};
+    const float w[3] = {sigmoid(in.logit[0]), sigmoid(in.logit[1]), sigmoid(in.logit[2])};
     float4 z[turns];
     float sq = 0;
 #pragma unroll
@@ -90,7 +106,7 @@ __device__ __forceinline__ void take(const Read& read, const float4 (&v)[3][kTur
 #pragma unroll
     for (int j = 0; j < turns; ++j) {
         const int i    = j * T + threadIdx.x;
-        const float4 g = quad(static_cast<const B*>(read.norm), i);
+        const float4 g = in.norm[j];
         y[i]           = {pack(z[j].x * inv * g.x, z[j].y * inv * g.y),
                           pack(z[j].z * inv * g.z, z[j].w * inv * g.w)};
     }
@@ -157,7 +173,13 @@ __global__ void __launch_bounds__(G::threads)
 #pragma unroll
         for (int j = 0; j < turns; ++j) { v[s][j] = at[(s * turns + j) * T]; }
     }
+    ReadInputs<G> in_first, in_second;
+    if constexpr (Reads > 0) { in_first.load(first); }
+    if constexpr (Reads > 1) { in_second.load(second); }
     if constexpr (Writes) {
+        float retained[3], written[3];
+#pragma unroll
+        for (int s = 0; s < 3; ++s) { retained[s] = get(retain, s), written[s] = get(write, s); }
         float4 x[turns];
 #pragma unroll
         for (int j = 0; j < turns; ++j) {
@@ -180,7 +202,7 @@ __global__ void __launch_bounds__(G::threads)
         }
 #pragma unroll
         for (int s = 0; s < 3; ++s) {
-            const float a = 1.f - 0.1f * sigmoid(-get(retain, s)), b = 2.f * sigmoid(get(write, s));
+            const float a = 1.f - 0.1f * sigmoid(-retained[s]), b = 2.f * sigmoid(written[s]);
 #pragma unroll
             for (int j = 0; j < turns; ++j) {
                 // a·u rounds first and b·x fuses into it, whichever product the compiler would
@@ -194,8 +216,8 @@ __global__ void __launch_bounds__(G::threads)
             }
         }
     }
-    if constexpr (Reads > 0) { take<G>(first, v, pos); }
-    if constexpr (Reads > 1) { take<G>(second, v, pos); }
+    if constexpr (Reads > 0) { take<G>(first, in_first, v, pos); }
+    if constexpr (Reads > 1) { take<G>(second, in_second, v, pos); }
 }
 
 constexpr int kWiden = 3; // turns of 256 values a block
@@ -256,6 +278,52 @@ __global__ void route_kernel(const float* logits, const float* bias, int* ids, f
     float rank        = (G::logit_bias ? logit : p) + bias[i] + expert_route_bonus(held, i);
     __shared__ int best[16];
     __shared__ float prob[most_selected];
+    if constexpr (experts == 512) {
+        if (routes <= 16) {
+            // The routes-th largest of the 16 warps' maxima bounds the routes-th largest rank from
+            // below: the experts at or above it, few, take their places by counting the ones
+            // before them, the order of the loop below.
+            __shared__ float tops[16], least, ranks[experts];
+            __shared__ int listed[experts], total;
+            const int lane = i & 31, warp = i >> 5;
+            float top      = rank;
+            for (int d = 16; d; d >>= 1) { top = fmaxf(top, __shfl_xor_sync(~0u, top, d)); }
+            if (!lane) { tops[warp] = top; }
+            __syncthreads();
+            if (i < 16) {
+                int before = 0;
+                for (int w = 0; w < 16; ++w) {
+                    before += tops[w] > tops[i] || (tops[w] == tops[i] && w < i);
+                }
+                if (before == routes - 1) { least = tops[i]; }
+            }
+            __syncthreads();
+            const bool takes    = rank >= least;
+            const unsigned mask = __ballot_sync(~0u, takes);
+            if (!lane) { best[warp] = __popc(mask); }
+            __syncthreads();
+            int at = __popc(mask & ((1u << lane) - 1u));
+            for (int w = 0; w < warp; ++w) { at += best[w]; }
+            if (takes) { ranks[at] = rank, listed[at] = i; }
+            if (i == experts - 1) { total = at + takes; }
+            __syncthreads();
+            if (takes) {
+                const int count = total;
+                int before      = 0;
+                for (int c = 0; c < count && before < routes; ++c) {
+                    before += ranks[c] > rank || (ranks[c] == rank && listed[c] < i);
+                }
+                if (before < routes) { ids[t * routes + before] = i, prob[before] = p; }
+            }
+            __syncthreads();
+            if (i < routes) {
+                float sum = 0;
+                for (int k = 0; k < routes; ++k) { sum += prob[k]; }
+                weights[t * routes + i] = prob[i] * (3.16f / fmaxf(sum, FLT_MIN));
+            }
+            return;
+        }
+    }
     for (int k = 0; k < routes; ++k) {
         float top    = reduce<true>(rank);
         unsigned tie = __ballot_sync(0xffffffff, rank == top);
@@ -301,6 +369,27 @@ __global__ void combine_kernel(const B* products, const float* weights, Weight n
     }
 }
 
+template <class G>
+__global__ void combine_rows_kernel(ProductRows from, const float* weights, Weight norm, B* y,
+                                    int routes) {
+    constexpr int latent = G::latent, turns = latent / 256;
+    int t = blockIdx.x;
+    float vals[turns] = {}, sq = 0.f;
+    for (int k = 0; k < routes; ++k) {
+        const int pair = t * routes + k, d = from.ids[pair] >= from.first;
+        const B* row   = (from.cached[d][pair] >= 0 ? from.rows[d] : from.cpu[d]) +
+                       std::int64_t(pair) * latent;
+        const float w = weights[pair];
+        for (int j = 0; j < turns; ++j) { vals[j] += w * get(row, j * 256 + threadIdx.x); }
+    }
+    for (int j = 0; j < turns; ++j) { sq += vals[j] * vals[j]; }
+    float inv = rsqrtf(reduce(sq) / latent + 1e-5f);
+    for (int j = 0; j < turns; ++j) {
+        int i             = j * 256 + threadIdx.x;
+        y[t * latent + i] = __float2bfloat16_rn(vals[j] * inv * get(norm, i));
+    }
+}
+
 // Keep the last three raw projections, independent of prompt chunk boundaries.
 template <int Dim>
 __global__ void conv_kernel(B* x, Weight weights, B* past, int n) {
@@ -320,6 +409,43 @@ __global__ void conv_kernel(B* x, Weight weights, B* past, int n) {
     past[c]           = __float2bfloat16_rn(u);
     past[c + Dim]     = __float2bfloat16_rn(v);
     past[c + 2 * Dim] = __float2bfloat16_rn(w);
+}
+
+// conv_kernel of the queries, keys and values and the trail's history_kernel of all three in one
+// launch: after token t a channel holds the three raw rows that token t + 1 convolves with.
+template <int Q, int K, int V>
+__global__ void conv_rows_kernel(B* q, B* k, B* v_rows, Weight wq, Weight wk, Weight wv, B* past,
+                                 int n, B* trail, std::int64_t stride) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= Q + K + V) { return; }
+    B* x           = q;
+    Weight weights = wq;
+    int dim        = Q;
+    if (c >= Q + K) {
+        x = v_rows, weights = wv, dim = V, past += 3 * (Q + K), trail += 3 * (Q + K), c -= Q + K;
+    } else if (c >= Q) {
+        x = k, weights = wk, dim = K, past += 3 * Q, trail += 3 * Q, c -= Q;
+    }
+    float u = get(past, c), v = get(past, c + dim), w = get(past, c + 2 * dim);
+    float a = get(weights, 4 * c), b = get(weights, 4 * c + 1);
+    float d = get(weights, 4 * c + 2), e = get(weights, 4 * c + 3);
+    for (int t = 0; t < n; ++t) {
+        float z        = get(x, t * dim + c);
+        float s        = a * u + b * v + d * w + e * z;
+        x[t * dim + c] = __float2bfloat16_rn(s * sigmoid(s));
+        u              = v;
+        v              = w;
+        w              = z;
+        if (stride && t + 1 < n) {
+            B* kept           = trail + t * stride + c;
+            kept[0]           = __float2bfloat16_rn(u);
+            kept[dim]         = __float2bfloat16_rn(v);
+            kept[2 * dim]     = __float2bfloat16_rn(w);
+        }
+    }
+    past[c]           = __float2bfloat16_rn(u);
+    past[c + dim]     = __float2bfloat16_rn(v);
+    past[c + 2 * dim] = __float2bfloat16_rn(w);
 }
 
 // Block (piece, row j, token t): row j of the three that token t + 1 convolves with.
@@ -910,11 +1036,31 @@ void combine(const Layer& l, const B* products, const float* weights, B* result,
 }
 
 template <class G>
+void combine_rows(const Layer& l, const ProductRows& from, const float* weights, B* result, int n,
+                  int routes, cudaStream_t stream) {
+    combine_rows_kernel<G><<<n, 256, 0, stream>>>(from, weights, l.latent_norm, result, routes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static bool conv_in_one() {
+    static const char* e = std::getenv("NINFER_CONV_ONE");
+    return e && std::atoi(e) != 0;
+}
+
+template <class G>
 void delta(const Layer& l, Delta d, B* conv, float* state, void* workspace, int n, Trail trail,
            cudaStream_t stream) {
     constexpr int heads = G::heads, q = heads * key, k = 3 * q, v = 3 * heads * value;
     if (n >= span_tokens) {
         delta_spans<G>(l, d, conv, state, workspace, n, stream);
+    } else if (conv_in_one()) {
+        const bool keeps = trail.p && n > 1;
+        conv_rows_kernel<q, k, v><<<(q + k + v + 255) / 256, 256, 0, stream>>>(
+            d.q, d.k, d.v, l.q_conv, l.k_conv, l.v_conv, conv, n,
+            keeps ? reinterpret_cast<B*>(trail.p + state_values<G> * sizeof(float)) : nullptr,
+            keeps ? std::int64_t(trail.stride / sizeof(B)) : 0);
+        delta_kernel<G>
+            <<<dim3(value / 8, heads), 256, 0, stream>>>(d, l.a_log, l.dt, state, n, trail);
     } else {
         if (trail.p && n > 1) {
             int offset      = 0;
@@ -1190,6 +1336,8 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
     template void expert_products<G>(const Layer&, const void* const*, int, const int*,           \
                                      const B*, B*, B*, void*, int, int, cudaStream_t, bool);      \
     template void combine<G>(const Layer&, const B*, const float*, B*, int, int, cudaStream_t);   \
+    template void combine_rows<G>(const Layer&, const ProductRows&, const float*, B*, int, int,   \
+                                  cudaStream_t);                                                  \
     template void delta<G>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);     \
     template void attend<G>(Attention, void*, const int*, int, int, float*, int, cudaStream_t);   \
     template void attend_sealed<G>(Attention, void*, const PagedKVLayerView&, const int*, int, int, \

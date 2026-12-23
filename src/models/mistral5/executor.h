@@ -1,3 +1,4 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 #pragma once
 
 #include "models/mistral5/kv_rows.h"
@@ -176,6 +177,10 @@ public:
         return std::max(options().lookup_tokens, options().mtp_tokens);
     }
 
+    // Whether the next calls' logits serve sampling that reads each token's largest ones only, with
+    // no mask, penalty or record of probabilities: the others may then be approximate.
+    void set_draft_floor(float floor); // draft()'s proposals end at the first at or below it
+    void set_screened(bool on);
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths);
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept);

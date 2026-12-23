@@ -1,4 +1,8 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 #include "models/mistral5/model.h"
+
+#include <cstdio>
+#include <cstdlib>
 #include "artifact/views.h"
 #include "core/tensor_split.h"
 #include "core/weight_view.h"
@@ -96,6 +100,13 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
     std::string component = "text/";
     // A Matrix takes BF16 words plain, in 12 bits each or as MXFP8 rows, a Weight the one format
     // `type`.
+    // NINFER_FIXED_SPLIT=N: the fixed weights of layers N and later go to the second device's
+    // memory, which the first device's kernels read through peer access (NVLink). For a model whose
+    // fixed weights exceed one card. Needs --devices A,B --tensor-parallel.
+    const char* fixed_split_env = std::getenv("NINFER_FIXED_SPLIT");
+    const int fixed_split       = fixed_split_env && device.size() > 1 ? std::atoi(fixed_split_env) : -1;
+    std::size_t fixed_rank      = 0; // of the layer being bound
+    std::uint64_t fixed_bytes[2] = {0, 0};
     auto bind = [&](auto& slot, const std::string& name, artifact::Shape shape,
                     QType type                = QType::BF16,
                     artifact::Residency where = artifact::Residency::Device) {
@@ -131,7 +142,11 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
         } else {
             data = &slot;
         }
-        if (where == artifact::Residency::Device) { pending.emplace_back(data, object); }
+        if (where == artifact::Residency::Device) {
+            pending.emplace_back(data, object);
+            if (fixed_rank) { binder.device_rank(object, fixed_rank); }
+            fixed_bytes[fixed_rank ? 1 : 0] += reader.geometry(object).bytes;
+        }
         if (where == artifact::Residency::Pinned) { pinned.emplace_back(data, object); }
         return ref;
     };
@@ -163,6 +178,7 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
     }
     for (int i = 0; i < count + int(mtp); ++i) {
         const bool drafting = i == count;
+        fixed_rank          = fixed_split >= 0 && !drafting && i >= fixed_split ? 1 : 0;
         if (drafting) {
             const auto& config = reader.directory().component("mtp").config;
             const bool shortcut =
@@ -289,6 +305,12 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
                 banks.push_back({std::move(w1), std::move(w2)});
             }
         }
+    }
+    fixed_rank = 0;
+    if (fixed_split >= 0) {
+        std::fprintf(stderr, "NINFER_FIXED_SPLIT %d : carte 0 %.1f Gio, carte 1 %.1f Gio de poids fixes (hors vision)\n",
+                     fixed_split, double(fixed_bytes[0]) / double(1ULL << 30),
+                     double(fixed_bytes[1]) / double(1ULL << 30));
     }
     if (vision) {
         const auto& config = reader.directory().component("vision").config;

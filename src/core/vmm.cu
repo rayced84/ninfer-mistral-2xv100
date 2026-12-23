@@ -1,3 +1,4 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 #include "core/vmm.h"
 
 #include "core/device_buffer.h"
@@ -253,6 +254,38 @@ void VmmRegion::restore_backing() {
         throw;
     }
     backed_ = true;
+}
+
+std::size_t VmmRegion::rehome(CUdeviceptr from, std::size_t bytes, int device) {
+    if (!backed_ || !holds(from)) { return 0; }
+    const std::size_t begin = (from - base_ + piece_ - 1) / piece_,
+                      end = std::min<std::size_t>((from - base_ + bytes) / piece_, reserved_ / piece_);
+    if (begin >= end) { return 0; }
+    const std::size_t size = (end - begin) * piece_;
+    const CUdeviceptr at   = base_ + begin * piece_;
+    CUdeviceptr copy       = 0;
+    NINFER_CU_CHECK(cuMemAddressReserve(&copy, size, piece_, 0, 0));
+    std::vector<CUmemGenericAllocationHandle> fresh;
+    for (std::size_t o = 0; o < size; o += piece_) {
+        fresh.push_back(vmm::create(piece_, device));
+        vmm::map(copy + o, piece_, fresh.back(), access_);
+    }
+    NINFER_CU_CHECK(cuMemcpyDtoD(copy, at, size));
+    NINFER_CU_CHECK(cuCtxSynchronize());
+    for (std::size_t o = 0, i = begin; o < size; o += piece_, ++i) {
+        NINFER_CU_CHECK(vmm::unmap(copy + o, piece_));
+        NINFER_CU_CHECK(vmm::unmap(base_ + i * piece_, piece_));
+        NINFER_CU_CHECK(cuMemRelease(handles_[i]));
+        handles_[i] = fresh[o / piece_];
+        vmm::map(base_ + i * piece_, piece_, handles_[i], access_);
+    }
+    (void)cuMemAddressFree(copy, size);
+    return size;
+}
+
+VmmRegion*& movable_weights() noexcept {
+    static VmmRegion* region = nullptr;
+    return region;
 }
 
 } // namespace ninfer

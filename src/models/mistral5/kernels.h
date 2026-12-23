@@ -1,3 +1,4 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 #pragma once
 
 #include "core/arena.h"
@@ -143,6 +144,19 @@ void take_rows(const void* rows, B* products, const int* cached, const int* miss
 template <class G>
 void combine(const Layer& layer, const B* products, const float* weights, B* result, int n,
              int routes, cudaStream_t stream);
+// combine() of rows that lie where two devices and the CPUs beside them left them: a pair of
+// device d, 1 where its expert is at least `first`, in rows[d] where cached[d] names it, else in
+// cpu[d].
+struct ProductRows {
+    const B* rows[2];
+    const B* cpu[2];
+    const int* cached[2];
+    const int* ids;
+    int first;
+};
+template <class G>
+void combine_rows(const Layer& layer, const ProductRows& from, const float* weights, B* result,
+                  int n, int routes, cudaStream_t stream);
 template <class G>
 void grouped_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
@@ -261,9 +275,42 @@ struct Projection {
     void* out = nullptr;
     int rows  = 0;
     bool fp32 = false;
+    int stride = 0; // values between two tokens' products in out (0: rows), for a band of rows
 };
 
-inline constexpr int projection_parts = 6, projection_tokens = 8;
+// Copies bytes (a multiple of 16) from one device to another over peer access, on the reader's stream.
+// `bytes` of rows (a multiple of 16), then `count` ids, read from another device into `out`.
+// With `local` it also takes the ids of the experts [first, last), from first, -1 for the others.
+void pull_input(const void* rows, std::size_t bytes, const int* ids, int count, void* out,
+                cudaStream_t stream, int* local = nullptr, int first = 0, int last = 0);
+// a[0, m) = first and b[0, n) = second (up to 8 each), as a kernel's arguments instead of two copies.
+void set_ints(int* a, const int* first, int m, int* b, const int* second, int n, cudaStream_t stream);
+void copy_peer(const void* src, void* dst, std::size_t bytes, cudaStream_t stream);
+// A band of the output head's rows whose exact products are taken only where they can be among a
+// token's screen_top largest (the samplers read at most 64). The Q4_0 rows of the same matrix give
+// every product `approx` first; a row's error is a sum of `cols` nearly independent terms, bounded
+// here by eight standard deviations of it (the largest of 42 million measured was 5.4), and rows
+// that stay below the screen_top-th smallest possible value keep the approximate product, below it.
+inline constexpr int screen_top = 72, screen_tokens = 4, screen_bins = 1024;
+struct Screen {
+    const unsigned char* q4 = nullptr; // the band's first row
+    Matrix exact;                      // row 0 of the whole matrix, 12-bit
+    int first = 0, rows = 0, cols = 0, vocab = 0;
+    float2* norms = nullptr; // [rows] of the row's rounding error and of its Q4_0 values
+    int* bins     = nullptr; // [screen_tokens][screen_bins], zero between calls
+    float* state  = nullptr; // [3][screen_tokens]: the thresholds, the input's norm and rounding
+    int* list     = nullptr; // [2 + rows]: how many, the next one, the rows
+    const int* full = nullptr; // nonzero: every row takes its exact product
+    const B* approx = nullptr; // [n][rows]
+    // Null, or another band's thresholds: enough of its rows lie above them for this one's rows
+    // below them not to be among the whole head's largest.
+    const float* other = nullptr;
+};
+void screen_norms(const Screen& s, cudaStream_t stream);
+// The thresholds, then the listed rows' exact products (which may read `other`).
+void screen_bounds(const Screen& s, const B* x, int n, cudaStream_t stream);
+void screen(const Screen& s, const B* x, B* logits, int n, cudaStream_t stream);
+inline constexpr int projection_parts = 12, projection_tokens = 8;
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream);
 
 // The bytes of `rows` rows of a matrix (an MXFP8 one's codes), and the BF16 words of rows

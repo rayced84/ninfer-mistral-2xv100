@@ -1,3 +1,4 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 #include "runtime/engine/mistral5_core.h"
 
 #include "core/startup.h"
@@ -12,6 +13,7 @@
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/weight_values.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <iterator>
 #include <optional>
@@ -67,7 +69,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("Mistral 5 runs on one GPU, or divides its routed experts "
                                     "over several with --tensor-parallel");
     }
-    if (options.tensor_parallel && (hybrid.dma_share || hybrid.cpu_threads != 0)) {
+    if (options.tensor_parallel && !std::getenv("NINFER_TP_CPU") &&
+        (hybrid.dma_share || hybrid.cpu_threads != 0)) {
         throw std::invalid_argument("--tensor-parallel divides Mistral 5's experts over the "
                                     "devices, every device holding or copying its own (no "
                                     "--expert-dma-share or --expert-cpu-threads)");

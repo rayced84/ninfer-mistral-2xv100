@@ -1,4 +1,9 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 #include "models/mistral5/cpu_rows_x86.h"
+
+#include <bit>
+#include <cstdlib>
+#include <cstdint>
 
 namespace ninfer::models::mistral5 {
 namespace {
@@ -70,14 +75,66 @@ void run(const CpuRowsCall& call) {
     });
 }
 
+// Variante « table » : tab[e][i] = bits(mag[i] * block_scale(e)) XOR (i << 28), 8 Ko.
+// Le XOR par (code << 28) annule i << 28 et ne laisse que le signe : plus de AND.
+// Même produit mag * échelle (multiplication IEEE identique), même ordre de FMA : exact.
+alignas(64) float g_tab[256][8];
+const bool g_tab_ready = [] {
+    const float mags[8] = {0.F, .5F, 1.F, 1.5F, 2.F, 3.F, 4.F, 6.F};
+    for (int e = 0; e < 256; ++e)
+        for (int i = 0; i < 8; ++i) {
+            volatile float v = mags[i] * block_scale(std::uint8_t(e));
+            std::uint32_t b = std::bit_cast<std::uint32_t>(float(v)) ^ (std::uint32_t(i) << 28);
+            g_tab[e][i] = std::bit_cast<float>(b);
+        }
+    return true;
+}();
+
+// Lecture anticipée des poids en RAM, en octets (NINFER_CPU_AHEAD, 0 : aucune).
+const std::ptrdiff_t kAhead = [] {
+    const char* e = std::getenv("NINFER_CPU_AHEAD");
+    return std::ptrdiff_t(e ? std::atoi(e) : 0);
+}();
+
+template <int C>
+void run_tab(const CpuRowsCall& call) {
+    rows<C>(call, [&](const std::uint8_t* w, float* sums) {
+        __m256 acc[C][4];
+        for (auto& lanes : acc)
+            for (auto& lane : lanes) lane = _mm256_setzero_ps();
+        for (int at = 0; at < call.k; at += 32, w += kMxfp4Block) {
+            if (kAhead) { _mm_prefetch(reinterpret_cast<const char*>(w + kAhead), _MM_HINT_T0); }
+            const __m256 table = _mm256_load_ps(g_tab[w[0]]);
+            for (int h = 0; h < 2; ++h) {
+                const __m256i codes = _mm256_cvtepu8_epi32(
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + 1 + 8 * h)));
+                const __m256i hi = _mm256_srli_epi32(codes, 4);
+                const __m256 low = _mm256_castsi256_ps(
+                    _mm256_xor_si256(_mm256_castps_si256(_mm256_permutevar8x32_ps(table, codes)),
+                                     _mm256_slli_epi32(codes, 28)));
+                const __m256 high = _mm256_castsi256_ps(
+                    _mm256_xor_si256(_mm256_castps_si256(_mm256_permutevar8x32_ps(table, hi)),
+                                     _mm256_slli_epi32(hi, 28)));
+                for (int c = 0; c < C; ++c) {
+                    const float* x = call.x[c] + at + 8 * h;
+                    acc[c][h]      = _mm256_fmadd_ps(low, _mm256_loadu_ps(x), acc[c][h]);
+                    acc[c][2 + h]  = _mm256_fmadd_ps(high, _mm256_loadu_ps(x + 16), acc[c][2 + h]);
+                }
+            }
+        }
+        for (int c = 0; c < C; ++c)
+            sums[c] = tree(_mm256_add_ps(acc[c][0], acc[c][2]), _mm256_add_ps(acc[c][1], acc[c][3]));
+    });
+}
+
 } // namespace
 
 void cpu_rows_avx2(const CpuRowsCall& call) {
     switch (call.columns) {
     case 1:
-        return single(call);
+        { static const bool leur = std::getenv("NINFER_CPU_SHUF") != nullptr; return leur ? single(call) : run_tab<1>(call); }
     case 2:
-        return run<2>(call);
+        return run_tab<2>(call);
     case 3:
         return run<3>(call);
     default:

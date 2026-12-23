@@ -1,3 +1,4 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 #include "models/dspine/proposal_tree.h"
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/muse_glimmer_core.h"
@@ -2457,6 +2458,9 @@ struct SequenceCore<Instance>::Impl {
         }
         std::vector<std::int32_t> drafted(rows.size() * steps);
         std::vector<float> confidence(rows.size() * steps);
+        if constexpr (requires { instance.executor->set_draft_floor(draft_floor); }) {
+            instance.executor->set_draft_floor(joint_floor ? 0.F : float(draft_floor));
+        }
         if constexpr (requires(std::span<const ops::SamplingConfig> s) {
                           instance.executor->draft(sequences, anchors, steps, drafted, confidence, s);
                       }) {
@@ -2742,8 +2746,24 @@ struct SequenceCore<Instance>::Impl {
         }
     }
 
+    // Tells an executor that can leave the small logits approximate whether this round may.
+    void screen(const std::vector<std::shared_ptr<Request>>& batch) {
+        if constexpr (requires { instance.executor->set_screened(true); }) {
+            instance.executor->set_screened(
+                std::all_of(batch.begin(), batch.end(), [&](const auto& request) {
+                    const SampleRow row = sample_row(*request);
+                    return !request->constrained && !request->mask && row.mask == nullptr &&
+                           !row.logprobs && row.readout == nullptr &&
+                           request->options.execution.readout_tokens.empty() &&
+                           row.params->presence_penalty == 0.0F &&
+                           row.params->frequency_penalty == 0.0F && row.params->top_k <= 64;
+                }));
+        }
+    }
+
     void plain_step(const std::vector<std::shared_ptr<Request>>& batch) {
         auto& executor = *instance.executor;
+        screen(batch);
         std::vector<std::uint32_t> sequences;
         std::vector<TokenId> tokens;
         for (const auto& request : batch) {
@@ -2811,6 +2831,7 @@ struct SequenceCore<Instance>::Impl {
                            const models::dspine::ProposalTree* tree) {
         auto& executor      = *instance.executor;
         const std::size_t b = batch.size();
+        screen(batch);
         std::vector<std::uint32_t> sequences;
         std::vector<TokenId> anchors;
         for (const auto& request : batch) {

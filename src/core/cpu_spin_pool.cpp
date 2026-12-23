@@ -1,5 +1,7 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 #include "core/cpu_spin_pool.h"
 
+#include <fstream>
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -76,6 +78,22 @@ bool pin_current(int cpu) {
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
+    // NINFER_CPU_PAIR: the core's other logical CPUs too, so that a thread another program
+    // preempts moves there instead of holding up the whole call.
+    static const bool pair = [] {
+        const char* e = std::getenv("NINFER_CPU_PAIR");
+        return e && std::atoi(e) != 0;
+    }();
+    if (pair) {
+        std::ifstream file("/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
+                           "/topology/thread_siblings_list");
+        std::string list;
+        if (std::getline(file, list)) {
+            for (const int other : ninfer::parse_cpu_list(list)) {
+                if (other >= 0 && other < CPU_SETSIZE) { CPU_SET(other, &set); }
+            }
+        }
+    }
     return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
 }
 #elif defined(_WIN32)
@@ -254,8 +272,23 @@ CpuSpinPool::CpuSpinPool(std::uint32_t threads, bool pin) {
         threads = std::min(threads, std::uint32_t(cpus.size()));
 #endif
     }
-    const auto cpu_of = [&](std::size_t i) { return i < cpus.size() ? cpus[i] : -1; };
+    // Several pools (one a device under expert parallelism) take cores in turn.
+    static std::atomic<std::size_t> next_core{0};
+    const std::size_t base = pin && std::getenv("NINFER_TP_CPU") ? next_core.fetch_add(std::max(1U, threads)) : 0;
+    const auto cpu_of = [&](std::size_t i) {
+        if (base == 0) { return i < cpus.size() ? cpus[i] : -1; }
+        return cpus.empty() ? -1 : cpus[(base + i) % cpus.size()];
+    };
     caller_cpu_ = cpu_of(0);
+    if (const char* aide = std::getenv("NINFER_CPU_AIDE"); pin && aide && std::atoi(aide)) {
+        for (Desk& desk : desks_) {
+            CpuSpinPool* none = nullptr;
+            if (desk.pool.compare_exchange_strong(none, this)) {
+                desk_ = &desk;
+                break;
+            }
+        }
+    }
     for (std::uint32_t i = 1; i < std::max(1U, threads); ++i) {
         const int cpu = cpu_of(i);
         workers_.emplace_back([this, cpu] { work(cpu); });
@@ -263,6 +296,10 @@ CpuSpinPool::CpuSpinPool(std::uint32_t threads, bool pin) {
 }
 
 CpuSpinPool::~CpuSpinPool() {
+    if (desk_) {
+        desk_->pool.store(nullptr);
+        while (desk_->visiting.load() != 0) { spin_hint(); }
+    }
     {
         std::lock_guard lock(mutex_);
         wake_line_.stop.store(true);
@@ -285,14 +322,37 @@ void CpuSpinPool::pin_caller() {
     caller_pinned_ = pin_current(caller_cpu_);
 }
 
-void CpuSpinPool::drain() {
+CpuSpinPool::Desk CpuSpinPool::desks_[CpuSpinPool::kDesks];
+
+bool CpuSpinPool::help(std::uint64_t seen) {
+    bool helped = false;
+    for (Desk& desk : desks_) {
+        if (&desk == desk_ || desk.open.load(std::memory_order_relaxed) == 0) { continue; }
+        desk.visiting.fetch_add(1);
+        if (CpuSpinPool* other = desk.pool.load()) {
+            other->drain(this, seen);
+            helped = true;
+        }
+        desk.visiting.fetch_sub(1);
+    }
+    return helped;
+}
+
+void CpuSpinPool::drain(const CpuSpinPool* idle, std::uint64_t seen) {
     std::uint64_t size = 0;
     std::size_t ran    = 0;
     for (;;) {
+        if (idle && idle->wake_line_.posted.load(std::memory_order_relaxed) != seen) { break; }
         const std::uint64_t ticket = ticket_.fetch_add(1, std::memory_order_acq_rel);
         const std::uint64_t now    = job_.size.load(std::memory_order_acquire);
         const std::size_t i        = std::size_t(ticket & 0xffffffffULL);
-        if ((now >> 32) != (ticket >> 32) || i >= (now & 0xffffffffULL)) { break; }
+        if ((now >> 32) != (ticket >> 32) || i >= (now & 0xffffffffULL)) {
+            if (desk_ && (now >> 32) == (ticket >> 32)) {
+                std::uint64_t run = now >> 32;
+                desk_->open.compare_exchange_strong(run, 0, std::memory_order_relaxed);
+            }
+            break;
+        }
         // A later run starts only once this part's jobs are counted, so every job of a part
         // belongs to one run.
         size = now;
@@ -327,6 +387,7 @@ void CpuSpinPool::work(int cpu) {
             continue;
         }
         if (wake_line_.spinning.load(std::memory_order_relaxed)) {
+            if (desk_ && help(seen)) { continue; }
             spin_hint();
             continue;
         }

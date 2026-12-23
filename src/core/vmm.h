@@ -1,3 +1,4 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 #pragma once
 
 #include "core/arena.h"
@@ -86,6 +87,15 @@ public:
     [[nodiscard]] bool backed() const noexcept { return backed_; }
     [[nodiscard]] explicit operator bool() const noexcept { return base_ != 0; }
 
+    // Moves the pieces that lie wholly inside [from, from + bytes) to `device`'s memory, contents
+    // and addresses kept; every device of the region still reads them. The caller has drained the
+    // region's work. Returns the bytes moved.
+    std::size_t rehome(CUdeviceptr from, std::size_t bytes, int device);
+    [[nodiscard]] std::size_t piece() const noexcept { return piece_; }
+    [[nodiscard]] bool holds(CUdeviceptr at) const noexcept {
+        return base_ != 0 && at >= base_ && at < base_ + reserved_;
+    }
+
     // Unmaps and frees every physical piece. The caller has drained all work that addresses the
     // region. Idempotent.
     void release_backing();
@@ -107,5 +117,9 @@ private:
     std::vector<CUmemGenericAllocationHandle> handles_;
     bool backed_ = false;
 };
+
+// NINFER_WEIGHT_MOVE: the loaded weights' region of the first device, whose pieces rehome() may
+// move; null without it. Set by the materializer, read while the executor starts.
+VmmRegion*& movable_weights() noexcept;
 
 } // namespace ninfer

@@ -1,3 +1,4 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 #include "core/decode_graph.h"
 
 #include "core/device_buffer.h"
@@ -7,6 +8,7 @@
 #include "core/nvtx.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -143,7 +145,12 @@ void DecodeGraphExecutable::instantiate(const DecodeGraphDefinition& definition)
     reset();
 
     cudaGraphExec_t exec  = nullptr;
-    const cudaError_t err = cudaGraphInstantiate(&exec, definition.graph_, 0);
+    // Captured nodes carry their stream's priority; the executable heeds it only when asked.
+    static const unsigned flags = [] {
+        const char* e = std::getenv("NINFER_SIDE_PRIORITY");
+        return e && std::atoi(e) ? unsigned(cudaGraphInstantiateFlagUseNodePriority) : 0U;
+    }();
+    const cudaError_t err = cudaGraphInstantiateWithFlags(&exec, definition.graph_, flags);
     if (err != cudaSuccess) {
         destroy_graph_exec(exec);
         if (err == cudaErrorMemoryAllocation) {

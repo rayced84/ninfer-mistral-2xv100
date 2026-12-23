@@ -1,3 +1,4 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 // The routed MXFP4 experts of a prompt chunk, with the pairs grouped by expert.
 //
 // An expert's rows are 17-byte blocks of 32 columns: an E8M0 scale and 32 E2M1 codes, the low
@@ -688,7 +689,7 @@ template <class G>
 __global__ void take_kernel(const uint4* from, uint4* to, const int* cached, const int* missing,
                             const int* cpu) {
     const int p = blockIdx.x;
-    if (!*cpu || cached[p] >= 0 || missing[p] >= 0) { return; }
+    if (cached[p] >= 0 || (missing && (!*cpu || missing[p] >= 0))) { return; }
     const int i = p * (G::latent / 8) + threadIdx.x;
     to[i]       = from[i];
 }

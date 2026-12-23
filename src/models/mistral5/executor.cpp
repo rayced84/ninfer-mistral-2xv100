@@ -1,3 +1,4 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 #include "models/mistral5/executor.h"
 
 #include "core/decode_graph.h"
@@ -25,6 +26,8 @@
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/softmax_attention/dense/sealed/sealed_attention.h"
 #include "ops/sparse_attention/sealed.h"
+#include <cstdio>
+#include <cstdlib>
 #include <cublas_v2.h>
 #include <algorithm>
 #include <array>
@@ -32,6 +35,7 @@
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
+#include <unordered_map>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -189,11 +193,39 @@ struct Core {
     // A hot placement (Model::owners) first numbers the routes in its order (`place`).
     struct Peer {
         cudaStream_t stream = nullptr;
+        std::unique_ptr<CpuExperts> cpu_experts; // before `delivery`, which calls it
         std::unique_ptr<ExpertDelivery> delivery;
         DeviceBuffer local, intermediate, workspace; // its pairs' IDs, up products, grouping
+        // NINFER_EXCHANGE_DIRECT: a call's input, read from device 0 by this device; when device 0
+        // has it (`posted`, on device 0) and when this device's rows are ready (`replied`), which
+        // device 0 then reads from this device.
+        DeviceBuffer input;
+        cudaEvent_t posted = nullptr, replied = nullptr;
     };
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
     std::vector<Peer> peers; // by rank; rank 0's is unused
+    // NINFER_DENSE_SPLIT=f: rows [first, rows) of the head and of the delta layers' matrices, a
+    // fraction f of them, also on device 1, which multiplies them for a call of a few tokens beside
+    // device 0 and writes its products into device 0's output over peer access (split_project()).
+    struct Split {
+        Matrix half;
+        int first = 0, rows = 0;
+        int last = 0;   // device 1's rows are [first, last); device 0 keeps the others
+        Matrix tail;    // rows [last, rows)
+    };
+    std::unordered_map<const void*, Split> splits; // by the whole matrix's data
+    std::vector<DeviceBuffer> split_weights;        // on device 1
+    DeviceBuffer split_x;                           // on device 1: a call's input
+    std::unordered_map<const void*, bool> far_mlps; // NINFER_FAR_MLP: `up` of the MLPs device 1 computes
+    DeviceBuffer far_mid;                 // on device 1: their middle rows
+    cudaStream_t split_stream = nullptr;            // on device 1
+    cudaEvent_t split_ready = nullptr, split_done = nullptr; // on device 0, on device 1
+    // NINFER_DRAFT_SPLIT=f: the drafter head's last rows (a fraction f) on device 1.
+    std::optional<ninfer::Weight> draft_near, draft_far; // device 0's rows, device 1's rows
+    int draft_first = 0;
+    DeviceBuffer draft_far_state;                        // on device 1
+    std::unique_ptr<WorkspaceArena> draft_far_space;     // on device 1
+    cudaEvent_t draft_ready = nullptr, draft_done = nullptr; // on device 0, on device 1
     std::unique_ptr<ExpertParallelExchange> exchange;
     DeviceBuffer pack, local; // rank 0's input of a call and its pairs' IDs
     DeviceBuffer place;       // a hot placement's position of every expert of every MoE layer
@@ -235,6 +267,7 @@ struct Core {
     } forked, joined;
 
     ExpertDelivery::Call call; // of the MoE layer that runs
+    ExpertDelivery::Call far_call; // its call on device 1
     DeviceBuffer draft_ids, draft_probs, draft_state, image_input;
     std::unique_ptr<PinnedHostBuffer> drafted; // the drafts and then their log-probabilities
     DeviceBuffer pixels;
@@ -509,6 +542,11 @@ struct Core {
         auto reserve           = [&](DeviceBuffer& block, std::size_t bytes) {
             block = DeviceBuffer(bytes);
             memory.workspace_bytes += bytes;
+            if (bytes > (20U << 20) && std::getenv("NINFER_MEMORY_STAT")) {
+                std::fprintf(stderr, "Mistral 5: reserve %td %.0f MiB\n",
+                             reinterpret_cast<const char*>(&block) - reinterpret_cast<const char*>(this),
+                             double(bytes) / (1 << 20));
+            }
         };
         reserve(handle_workspace, 8U << 20);
         check_blas(cublasSetStream(blas.handle, stream));
@@ -604,8 +642,16 @@ struct Core {
         }
         if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
         if (ahead && !ahead->active()) { ahead.reset(); }
-        if (m.banks.empty() && n >= 64) { // fork_experts() needs room in `scratch`
-            CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
+        const char* fork_host = std::getenv("NINFER_FORK_HOST"); // with host experts too
+        if ((m.banks.empty() || (fork_host && std::atoi(fork_host) != 0)) && n >= 64) {
+            // fork_experts() needs room in `scratch`
+            // NINFER_SIDE_PRIORITY: its kernels go before the dense ones', whose blocks fill the
+            // device: the routes the host and the other devices wait for leave earlier.
+            const char* first = std::getenv("NINFER_SIDE_PRIORITY");
+            int least = 0, greatest = 0;
+            CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+            CUDA_CHECK(cudaStreamCreateWithPriority(&side.stream, cudaStreamNonBlocking,
+                                                    first && std::atoi(first) ? greatest : 0));
         }
         if (const auto& lora = options.lora) {
             if (lora->sites.size() != model.layers.size() || lora->adapters == 0 ||
@@ -665,11 +711,27 @@ struct Core {
                 Peer& peer = peers[r];
                 CUDA_CHECK(cudaStreamCreateWithFlags(&peer.stream, cudaStreamNonBlocking));
                 peer.local        = DeviceBuffer(n * routes * sizeof(int));
+                if (direct_exchange()) {
+                    peer.input = DeviceBuffer(input_bytes(int(n)));
+                    CUDA_CHECK(cudaEventCreateWithFlags(&peer.replied, cudaEventDisableTiming));
+                    RankBinding root(device, 0);
+                    CUDA_CHECK(cudaEventCreateWithFlags(&peer.posted, cudaEventDisableTiming));
+                }
                 peer.intermediate = DeviceBuffer(n * routes * width * sizeof(B));
                 peer.workspace    = DeviceBuffer(kernels::expert_workspace_bytes<G>(int(n), routes));
+                if (std::getenv("NINFER_MEMORY_STAT")) {
+                    std::fprintf(stderr, "Mistral 5: peer %.0f %.0f %.0f MiB, routing %td scratch %td words %td logits %td streams %td\n",
+                                 double(peer.local.bytes) / (1 << 20), double(peer.intermediate.bytes) / (1 << 20),
+                                 double(peer.workspace.bytes) / (1 << 20), reinterpret_cast<char*>(&routing) - reinterpret_cast<char*>(this),
+                                 reinterpret_cast<char*>(&scratch) - reinterpret_cast<char*>(this), reinterpret_cast<char*>(&words) - reinterpret_cast<char*>(this),
+                                 reinterpret_cast<char*>(&logits) - reinterpret_cast<char*>(this), reinterpret_cast<char*>(&streams) - reinterpret_cast<char*>(this));
+                }
             }
             plan_place();
         }
+        plan_splits();
+        plan_draft_split();
+        plan_screen();
         {
             // The rows that grow later need their memory too (the elastic cache gives it back,
             // but what else the device holds must leave room for all of them), and the device
@@ -717,6 +779,15 @@ struct Core {
             // prompt tokens, 101.9 -> 105.6 over 512 after 4,096; the same answers and rounds, 14%
             // fewer admissions, 2-3% fewer bytes copied. Flash keeps 95%: not measured.
             if constexpr (std::is_same_v<G, Nano>) { transport.tier.decay = 0.5F; }
+            const auto tuned = [](const char* name, auto& value) {
+                if (const char* e = std::getenv(name)) { value = std::remove_reference_t<decltype(value)>(std::atof(e)); }
+            };
+            tuned("NINFER_TIER_EVERY", transport.tier.every);
+            tuned("NINFER_TIER_SWAPS", transport.tier.swaps);
+            tuned("NINFER_TIER_DECAY", transport.tier.decay);
+            tuned("NINFER_TIER_GAIN", transport.tier.min_gain);
+            tuned("NINFER_TIER_COUNT", transport.tier.min_count);
+            tuned("NINFER_TIER_RATIO", transport.tier.gain_ratio);
             transport.cache_bytes   = options.expert_cache_bytes;
             // A growing cache's next positions come from the headroom before the expert cache has
             // to give memory back.
@@ -732,7 +803,10 @@ struct Core {
                     "Mistral 5: the DMA share must be 0..1 and CPU threads 0..256");
             }
             // Under expert parallelism every device copies its misses.
-            if (dma_share < 1 && ranges.empty()) {
+            const char* tp_env = std::getenv("NINFER_TP_CPU");
+            const int tp_cpu   = ranges.empty() || !tp_env ? 0 : std::atoi(tp_env);
+            const char* tp_thr = std::getenv("NINFER_TP_CPU_THREADS");
+            if (dma_share < 1 && (ranges.empty() || tp_cpu >= 1)) {
                 const int most              = (kernels::grouped_pairs - 1) / routes;
                 cpu_experts                 = std::make_unique<CpuExperts>(latent, width, routes);
                 transport.cpu.products      = cpu_experts.get();
@@ -741,13 +815,20 @@ struct Core {
                 transport.cpu.share         = 1.0 - double(dma_share);
                 transport.cpu.balance       = !options.expert_dma_share;
                 transport.cpu.threads       = options.expert_cpu_threads;
+                if (!ranges.empty()) { transport.cpu.threads = tp_thr ? std::uint32_t(std::atoi(tp_thr)) : 8U; }
             }
             delivery = std::make_unique<ExpertDelivery>(device.entry(), m.files, std::move(sources),
                                                         transport);
+            if (side.stream) { delivery->accept(side.stream); }
             for (std::size_t r = 1; r < peers.size(); ++r) {
                 RankBinding bind(device, r);
                 ExpertDeliveryOptions peer = transport;
                 peer.cpu                   = {};
+                if (tp_cpu >= 2 && cpu_experts) {
+                    peers[r].cpu_experts = std::make_unique<CpuExperts>(latent, width, routes);
+                    peer.cpu             = transport.cpu;
+                    peer.cpu.products    = peers[r].cpu_experts.get();
+                }
                 peer.elastic               = false; // the caches live on the first device
                 peer.residents             = expert_residents(m.storage_stats().device_bytes(r));
                 // The delivery serves the calls on the rank's own stream.
@@ -761,6 +842,23 @@ struct Core {
 
     ~Core() {
         if (growing) { (void)ninfer::wait_for_stream(stream); }
+        if (split_stream) {
+            {
+                RankBinding bind(device, 1);
+                (void)ninfer::wait_for_stream(split_stream);
+                split_weights.clear();
+                split_x = {};
+                far_mid = {};
+                draft_far_state = {};
+                draft_far_space.reset();
+                if (draft_done) { (void)cudaEventDestroy(draft_done); }
+                (void)cudaEventDestroy(split_done);
+                (void)cudaStreamDestroy(split_stream);
+            }
+            if (screen_ready) { (void)cudaEventDestroy(screen_ready); }
+            (void)cudaEventDestroy(split_ready);
+            if (draft_ready) { (void)cudaEventDestroy(draft_ready); }
+        }
         for (std::size_t r = 1; r < peers.size(); ++r) {
             Peer& peer = peers[r];
             if (!peer.stream) { continue; }
@@ -1145,6 +1243,269 @@ struct Core {
         return base + decoded.back().second;
     }
 
+    void plan_draft_split() {
+        const char* e = std::getenv("NINFER_DRAFT_SPLIT");
+        if (!e || !split_stream || !model.mtp || !model.mtp->head) { return; }
+        const double far = std::atof(e);
+        if (!(far > 0 && far < 1)) { return; }
+        const ninfer::Weight& h = *model.mtp->head;
+        if (h.layout != QuantLayout::GgufBlocks || h.qhigh || h.scales || h.input_columns ||
+            h.weight_divisors || h.n != vocab || h.payload_bytes % std::uint64_t(vocab) ||
+            h.qdata != h.payload) {
+            std::fprintf(stderr, "Mistral 5: drafter head not split (layout)\n");
+            return;
+        }
+        const std::uint64_t row = h.payload_bytes / std::uint64_t(vocab);
+        int first = int(std::lround(vocab * (1 - far) / 256)) * 256;
+        if (first <= 0 || first >= vocab) { return; }
+        VmmRegion* region = movable_weights();
+        std::uint64_t moved_from = 0;
+        if (region && region->holds(CUdeviceptr(h.payload))) {
+            const std::uint64_t data = std::uint64_t(h.payload), piece = region->piece(),
+                                base = std::uint64_t(region->span().data);
+            moved_from = (data + row * first - base + piece - 1) / piece * piece + base;
+            first      = int((moved_from - data + row * 256 - 1) / (row * 256)) * 256;
+        } else {
+            region = nullptr;
+        }
+        const std::uint64_t skip = row * std::uint64_t(first), bytes = h.payload_bytes - skip;
+        ninfer::Weight near = h, farw = h;
+        near.n = near.shape[0] = near.padded_shape[0] = first;
+        near.payload_bytes = skip;
+        {
+            RankBinding bind(device, 1);
+            if (region) {
+                (void)region->rehome(CUdeviceptr(moved_from),
+                                     std::uint64_t(h.payload) + h.payload_bytes - moved_from,
+                                     device.rank(1).device);
+                farw.payload = farw.qdata = static_cast<std::byte*>(const_cast<void*>(
+                                                static_cast<const void*>(h.payload))) + skip;
+            } else {
+                split_weights.emplace_back(std::size_t(bytes));
+                CUDA_CHECK(cudaMemcpy(split_weights.back().p,
+                                      static_cast<const std::byte*>(h.payload) + skip, bytes,
+                                      cudaMemcpyDefault));
+                farw.payload = farw.qdata = split_weights.back().p;
+            }
+            farw.payload_bytes = bytes;
+            farw.n = farw.shape[0] = farw.padded_shape[0] = vocab - first;
+            draft_far_state = DeviceBuffer(hidden * sizeof(B));
+            draft_far_space = std::make_unique<WorkspaceArena>(ops::linear_workspace_capacity_bytes(
+                h.qtype, vocab - first, hidden, ops::LinearPolicy::AllowA8, 1, 1));
+            CUDA_CHECK(cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming));
+        }
+        CUDA_CHECK(cudaEventCreateWithFlags(&draft_ready, cudaEventDisableTiming));
+        draft_near = near;
+        draft_far = farw;
+        draft_first = first;
+        std::fprintf(stderr, "Mistral 5: drafter head split at row %d, %zu MiB on device 1\n", first,
+                     std::size_t(bytes >> 20));
+    }
+
+    // NINFER_FAR_MLP=n: device 1 computes the MLP beside the experts of the first n MoE layers. Their
+    // weights move there in whole pieces of 2 MiB; the ends that share a piece with another matrix
+    // stay on device 0, and device 1 reads them from it.
+    void plan_far_mlps() {
+        const char* e   = std::getenv("NINFER_FAR_MLP");
+        int left        = e ? std::atoi(e) : 0;
+        VmmRegion* region = movable_weights();
+        if (left <= 0 || !region) { return; }
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+        for (const Layer& l : model.layers) {
+            if (left == 0) { break; }
+            if (l.bank < 0 || !l.up || !l.down || splits.count(l.up.data) || splits.count(l.down.data)) { continue; }
+            for (const Matrix* m : {&l.up, &l.down}) {
+                const auto at = std::uint64_t(m->data);
+                if (!region->holds(CUdeviceptr(at))) { continue; }
+                spans.emplace_back(at, at + std::uint64_t(kernels::matrix_bytes(
+                                                *m, m == &l.up ? width : hidden,
+                                                m == &l.up ? hidden : width)));
+            }
+            far_mlps.emplace(l.up.data, true);
+            --left;
+        }
+        std::sort(spans.begin(), spans.end());
+        std::uint64_t moved = 0, wanted = 0;
+        for (std::size_t i = 0; i < spans.size();) {
+            auto [from, to] = spans[i];
+            wanted += to - from;
+            for (++i; i < spans.size() && spans[i].first <= to + 65536; ++i) {
+                wanted += spans[i].second - spans[i].first;
+                to = std::max(to, spans[i].second);
+            }
+            moved += region->rehome(CUdeviceptr(from), to - from, device.rank(1).device);
+        }
+        far_mid = DeviceBuffer(std::size_t(kernels::projection_tokens) * width * sizeof(B));
+        std::fprintf(stderr, "Mistral 5: %zu MLPs on device 1, %zu of %zu MiB moved\n",
+                     far_mlps.size(), std::size_t(moved >> 20), std::size_t(wanted >> 20));
+    }
+
+    void plan_splits() {
+        const char* e = std::getenv("NINFER_DENSE_SPLIT");
+        if (!e || device.size() < 2) { return; }
+        const double far = std::atof(e);
+        if (!(far > 0 && far < 1)) { return; }
+        struct Want {
+            const Matrix* m;
+            int rows, cols;
+            double far;
+        };
+        std::vector<Want> wants;
+        // NINFER_DENSE_SPLIT_HEAD / _DELTA / _OUT: another fraction for those (0: not split)
+        const auto fraction = [&](const char* name, double base) {
+            const char* v = std::getenv(name);
+            return v ? std::atof(v) : base;
+        };
+        const double head = fraction("NINFER_DENSE_SPLIT_HEAD", far),
+                     delta = fraction("NINFER_DENSE_SPLIT_DELTA", far),
+                     out = fraction("NINFER_DENSE_SPLIT_OUT", delta),
+                     attn = fraction("NINFER_DENSE_SPLIT_ATTN", 0),
+                     mlp = fraction("NINFER_DENSE_SPLIT_MLP", 0),
+                     dmlp = fraction("NINFER_DENSE_SPLIT_DMLP", 0);
+        const auto in = [](double f) { return f > 0 && f < 1; };
+        if (model.head && head > 0 && head < 1) { wants.push_back({&model.head, vocab, hidden, head}); }
+        {
+            for (const Layer& l : model.layers) {
+                if (in(dmlp) && l.up && l.kind == '-') {
+                    wants.push_back({&l.up, G::mlp, hidden, dmlp});
+                    wants.push_back({&l.down, hidden, G::mlp, dmlp});
+                }
+                if (in(mlp) && l.up) {
+                    const int dim = l.kind == '-' ? G::mlp : width;
+                    wants.push_back({&l.up, dim, hidden, mlp});
+                    wants.push_back({&l.down, hidden, dim, mlp});
+                }
+                if (l.kind != 'M') {
+                    if (in(attn) && l.q) {
+                        wants.push_back({&l.q, attention_width, hidden, attn});
+                        wants.push_back({&l.k, 256, hidden, attn});
+                        wants.push_back({&l.v, 256, hidden, attn});
+                        if (l.idx_k) { wants.push_back({&l.idx_k, 128, hidden, attn}); }
+                        if (l.idx_q) { wants.push_back({&l.idx_q, index_q, hidden, attn}); }
+                        wants.push_back({&l.out, hidden, attention_width, attn});
+                    }
+                    continue;
+                }
+                if (delta > 0 && delta < 1) {
+                    wants.push_back({&l.q, gdp_q, hidden, delta});
+                    wants.push_back({&l.k, gdp_k, hidden, delta});
+                    wants.push_back({&l.v, gdp_v, hidden, delta});
+                    wants.push_back({&l.gate, gdp_out, hidden, delta});
+                }
+                if (out > 0 && out < 1) { wants.push_back({&l.out, hidden, gdp_out, out}); }
+            }
+        }
+        std::size_t total = 0;
+        {
+            RankBinding bind(device, 1);
+            for (const Want& w : wants) {
+                const Matrix& m = *w.m;
+                if (!m || w.cols % 256 || splits.count(m.data)) { continue; }
+                int first = int(std::lround(w.rows * (1 - w.far) / 32)) * 32;
+                if (first <= 0 || first >= w.rows) { continue; }
+                if (VmmRegion* region = movable_weights();
+                    region && region->holds(CUdeviceptr(m.data)) && !m.scales) {
+                    // Whole 2 MiB pieces of the matrix move to device 1; the rows that lie wholly
+                    // in them are its own, the few around them stay device 0's.
+                    const std::uint64_t data = std::uint64_t(m.data), piece = region->piece(),
+                                        row  = std::uint64_t(kernels::matrix_bytes(m, 1, w.cols)),
+                                        base = std::uint64_t(region->span().data);
+                    const std::uint64_t from = (data + row * first - base + piece - 1) / piece * piece + base,
+                                        to   = (data + row * w.rows - base) / piece * piece + base;
+                    if (to <= from) { continue; }
+                    const int begin = int((from - data + row * 32 - 1) / (row * 32)) * 32,
+                              end   = int((to - data) / (row * 32)) * 32;
+                    if (end - begin < 256) { continue; }
+                    Split s;
+                    s.first = begin, s.last = end, s.rows = w.rows;
+                    s.half = s.tail = m;
+                    s.half.data   = static_cast<const std::byte*>(m.data) + row * begin;
+                    s.half.values = std::int64_t(end - begin) * w.cols;
+                    s.tail.data   = static_cast<const std::byte*>(m.data) + row * end;
+                    s.tail.values = std::int64_t(w.rows - end) * w.cols;
+                    total += region->rehome(CUdeviceptr(from), to - from, device.rank(1).device);
+                    splits.emplace(m.data, s);
+                    continue;
+                }
+                const auto skip  = kernels::matrix_bytes(m, first, w.cols);
+                const auto bytes = kernels::matrix_bytes(m, w.rows, w.cols) - skip;
+                Split s;
+                s.first = first;
+                s.rows  = w.rows;
+                s.last  = w.rows;
+                s.half  = m;
+                split_weights.emplace_back(std::size_t(bytes));
+                CUDA_CHECK(cudaMemcpy(split_weights.back().p,
+                                      static_cast<const std::byte*>(m.data) + skip, bytes,
+                                      cudaMemcpyDefault));
+                s.half.data   = split_weights.back().p;
+                s.half.values = std::int64_t(w.rows - first) * w.cols;
+                total += bytes;
+                if (m.scales) {
+                    const std::int64_t a = std::int64_t(first) * w.cols / 32,
+                                       b = std::int64_t(w.rows) * w.cols / 32;
+                    split_weights.emplace_back(std::size_t(b - a));
+                    CUDA_CHECK(cudaMemcpy(split_weights.back().p,
+                                          static_cast<const std::byte*>(m.scales) + a, b - a,
+                                          cudaMemcpyDefault));
+                    s.half.scales = split_weights.back().p;
+                    total += b - a;
+                }
+                splits.emplace(m.data, s);
+            }
+            if (splits.empty()) { return; }
+            plan_far_mlps();
+            split_x = DeviceBuffer(std::size_t(kernels::projection_tokens) *
+                                   std::max({hidden, gdp_out, attention_width, G::mlp, width}) * sizeof(B));
+            CUDA_CHECK(cudaStreamCreateWithFlags(&split_stream, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreateWithFlags(&split_done, cudaEventDisableTiming));
+        }
+        CUDA_CHECK(cudaEventCreateWithFlags(&split_ready, cudaEventDisableTiming));
+        std::fprintf(stderr, "Mistral 5: dense split %.2f, %zu matrices, %zu MiB on device 1\n",
+                     far, splits.size(), total >> 20);
+    }
+
+    // kernels::project(), the split matrices' far rows on device 1 beside device 0's.
+    void split_project(const kernels::Projection* list, int count, const B* x, int cols, int n) {
+        std::array<kernels::Projection, kernels::projection_parts> own{}, far{};
+        int nf = 0, no = count;
+        for (int i = 0; i < count; ++i) {
+            own[i] = list[i];
+            if (splits.empty()) { continue; }
+            const auto it = splits.find(list[i].weights.data);
+            if (it == splits.end() || it->second.rows != list[i].rows) { continue; }
+            const Split& s     = it->second;
+            const int stride   = list[i].stride ? list[i].stride : list[i].rows;
+            own[i].rows        = s.first;
+            own[i].stride      = stride;
+            far[nf++]          = {s.half,
+                                  static_cast<std::byte*>(list[i].out) +
+                                      std::size_t(s.first) * (list[i].fp32 ? sizeof(float) : sizeof(B)),
+                                  s.last - s.first, list[i].fp32, stride};
+            if (s.last < s.rows) {
+                own[no++] = {s.tail,
+                             static_cast<std::byte*>(list[i].out) +
+                                 std::size_t(s.last) * (list[i].fp32 ? sizeof(float) : sizeof(B)),
+                             s.rows - s.last, list[i].fp32, stride};
+            }
+        }
+        if (!nf) {
+            kernels::project(list, count, x, cols, n, stream);
+            return;
+        }
+        CUDA_CHECK(cudaEventRecord(split_ready, stream));
+        {
+            RankBinding bind(device, 1);
+            CUDA_CHECK(cudaStreamWaitEvent(split_stream, split_ready, 0));
+            kernels::copy_peer(x, split_x.p, std::size_t(n) * cols * sizeof(B), split_stream);
+            kernels::project(far.data(), nf, static_cast<const B*>(split_x.p), cols, n,
+                             split_stream);
+            CUDA_CHECK(cudaEventRecord(split_done, split_stream));
+        }
+        kernels::project(own.data(), no, x, cols, n, stream);
+        CUDA_CHECK(cudaStreamWaitEvent(stream, split_done, 0));
+    }
+
     // Dense projections run on the entry device. Volta and Turing keep FP16, and the A100 class
     // keeps BF16, as does a card whose profile measured BF16 faster.
     bool integer_dense() const {
@@ -1197,7 +1558,7 @@ struct Core {
                 bool fp32 = false) {
         if (n <= kernels::projection_tokens && cols % 256 == 0) {
             const kernels::Projection one{w, out, rows, fp32};
-            kernels::project(&one, 1, x, cols, n, stream);
+            split_project(&one, 1, x, cols, n);
             return;
         }
         if (integer_layers && !fp32 && rows % 128 == 0 && cols % 512 == 0) {
@@ -1239,7 +1600,7 @@ struct Core {
     // Several matrices over one input: in one launch for a few tokens.
     void linears(std::span<const kernels::Projection> parts, const B* x, int cols, int n) {
         if (n <= kernels::projection_tokens) {
-            kernels::project(parts.data(), int(parts.size()), x, cols, n, stream);
+            split_project(parts.data(), int(parts.size()), x, cols, n);
             return;
         }
         for (const auto& p : parts) { linear(p.weights, x, p.out, p.rows, cols, n, p.fp32); }
@@ -1576,7 +1937,12 @@ struct Core {
         if (narrow(n)) {
             kernels::narrow_experts<G>(l, table, count, c.cached_ids, x, intermediate, products, n,
                                        routes, on);
-            from.await(on);
+            if (c.cpu) {
+                from.await_cpu(on, std::uint32_t(n * routes));
+            } else {
+                from.await(on);
+            }
+            if (!c.missing_ids) { return; } // the CPU's products are the rest
             kernels::narrow_experts<G>(l, table, count, c.missing_ids, x, intermediate, products, n,
                                        routes, on);
         } else {
@@ -1589,22 +1955,61 @@ struct Core {
     // Rank 0's half of a call's exchange (routed_experts() collects it): the call's latent rows
     // and routes go to every other device, which computes the rows of its experts' pairs on its
     // own stream and replies with them.
+    // NINFER_FUSE, bits: 2 a peer's input and its own
+    // ids in one launch, 4 the products combined from where they lie (with NINFER_CPU_ALL).
+    static bool fused(int what) {
+        static const int bits = [] {
+            const char* e = std::getenv("NINFER_FUSE");
+            return e ? std::atoi(e) : 0;
+        }();
+        return (bits & what) != 0;
+    }
+    // Every row of the narrow call lies in device 0's or device 1's products or in their CPUs'.
+    [[nodiscard]] bool combines_rows(const ExpertDelivery::Call& near, int n) const {
+        return fused(4) && direct_exchange() && narrow(n) && peers.size() == 2 && near.cpu &&
+               !near.missing_ids && far_call.cpu && !far_call.missing_ids;
+    }
+
+    static bool direct_exchange() {
+        static const bool on = [] {
+            const char* e = std::getenv("NINFER_EXCHANGE_DIRECT");
+            return e && std::atoi(e) != 0;
+        }();
+        return on;
+    }
+
     void send_experts(const Layer& l, const B* down, const int* ids, int n) {
         const std::size_t pairs = std::size_t(n) * routes, rows = n * latent * sizeof(B);
         auto* in                = static_cast<std::byte*>(pack.p);
+        if (direct_exchange() && narrow(n)) {
+            for (std::size_t r = 1; r < peers.size(); ++r) { CUDA_CHECK(cudaEventRecord(peers[r].posted, stream)); }
+        } else {
         CUDA_CHECK(cudaMemcpyAsync(in, down, rows, cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(in + rows, ids, pairs * sizeof(int), cudaMemcpyDeviceToDevice,
                                    stream));
+        }
         const std::size_t bytes = input_bytes(n);
-        slot                    = exchange->send(pack.p, bytes, stream);
+        if (!(direct_exchange() && narrow(n))) { slot = exchange->send(pack.p, bytes, stream); }
         for (std::size_t r = 1; r < peers.size(); ++r) {
             RankBinding bind(device, r);
             Peer& peer  = peers[r];
-            auto* input = static_cast<std::byte*>(exchange->receive(r, bytes, slot, peer.stream));
+            std::byte* input = nullptr;
+            if (direct_exchange() && narrow(n)) {
+                // Over peer access: one kernel of this device reads both from device 0.
+                input = static_cast<std::byte*>(peer.input.p);
+                CUDA_CHECK(cudaStreamWaitEvent(peer.stream, peer.posted, 0));
+                kernels::pull_input(down, rows, ids, int(pairs), input, peer.stream,
+                                    fused(2) ? static_cast<int*>(peer.local.p) : nullptr,
+                                    int(ranges[r].first), int(ranges[r].second));
+            } else {
+                input = static_cast<std::byte*>(exchange->receive(r, bytes, slot, peer.stream));
+            }
             auto* mine  = static_cast<int*>(peer.local.p);
             const auto [first, last] = ranges[r];
-            ops::gguf::moe_local_experts(reinterpret_cast<const int*>(input + rows), int(pairs),
-                                         int(first), int(last), mine, peer.stream);
+            if (!(fused(2) && direct_exchange() && narrow(n))) {
+                ops::gguf::moe_local_experts(reinterpret_cast<const int*>(input + rows), int(pairs),
+                                             int(first), int(last), mine, peer.stream);
+            }
             if (!peer.delivery) {
                 // Its piece of the banks on its own device.
                 Layer piece = l;
@@ -1615,19 +2020,54 @@ struct Core {
                                          static_cast<B*>(peer.intermediate.p),
                                          static_cast<B*>(exchange->part(r)), peer.workspace.p, n,
                                          routes, peer.stream, fast_experts);
+                if (direct_exchange() && narrow(n)) {
+                CUDA_CHECK(cudaEventRecord(peer.replied, peer.stream));
+            } else {
                 exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
+            }
                 continue;
             }
-            const auto c = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream);
+            const ExpertDelivery::Input peer_in{input, CpuExperts::input_bytes(latent, n)};
+            const auto c = peer.delivery->begin(
+                l.bank, mine, std::uint32_t(pairs), peer.stream,
+                peer.cpu_experts && narrow(n) ? std::span(&peer_in, 1)
+                                              : std::span<const ExpertDelivery::Input>());
             held_products(l, *peer.delivery, c, int(last - first), mine,
                           reinterpret_cast<const B*>(input), static_cast<B*>(peer.intermediate.p),
                           static_cast<B*>(exchange->part(r)), peer.workspace.p, n, peer.stream);
-            exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
+            far_call = c;
+            if (c.cpu && !(fused(4) && combines_rows(c, n))) {
+                kernels::take_rows<G>(c.products, static_cast<B*>(exchange->part(r)), c.cached_ids,
+                                      c.missing_ids, c.cpu, n, routes, peer.stream);
+            }
+            if (direct_exchange() && narrow(n)) {
+                CUDA_CHECK(cudaEventRecord(peer.replied, peer.stream));
+            } else {
+                exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
+            }
         }
     }
 
     void feed_forward(const Layer& l, const B* x, B* y, B* tmp, int n) {
         int dim = l.kind == '-' ? G::mlp : width;
+        if (n <= kernels::projection_tokens && far_mlps.count(l.up.data)) {
+            // The whole block on device 1, whose memory holds its weights: it reads the input from
+            // device 0 and leaves the output there.
+            CUDA_CHECK(cudaEventRecord(split_ready, stream));
+            {
+                RankBinding bind(device, 1);
+                auto* mid = static_cast<B*>(far_mid.p);
+                CUDA_CHECK(cudaStreamWaitEvent(split_stream, split_ready, 0));
+                kernels::copy_peer(x, split_x.p, std::size_t(n) * hidden * sizeof(B), split_stream);
+                const kernels::Projection up{l.up, mid, dim, false}, down{l.down, y, hidden, false};
+                kernels::project(&up, 1, static_cast<const B*>(split_x.p), hidden, n, split_stream);
+                kernels::activate(mid, n * dim, split_stream);
+                kernels::project(&down, 1, mid, dim, n, split_stream);
+                CUDA_CHECK(cudaEventRecord(split_done, split_stream));
+            }
+            CUDA_CHECK(cudaStreamWaitEvent(stream, split_done, 0));
+            return;
+        }
         linear(l.up, x, tmp, dim, hidden, n);
         kernels::activate(tmp, n * dim, stream);
         linear(l.down, tmp, y, hidden, dim, n);
@@ -1654,13 +2094,33 @@ struct Core {
                               ranges.empty() ? ids : static_cast<const int*>(local.p), down, tmp,
                               products, routing.p, n, stream);
             }
-            if (call.cpu && delivery) {
+            const bool in_place = delivery && combines_rows(call, n);
+            if (call.cpu && delivery && !in_place) {
                 kernels::take_rows<G>(call.products, products, call.cached_ids, call.missing_ids,
                                       call.cpu, n, routes, stream);
             }
             if (!ranges.empty()) {
-                const auto parts =
-                    exchange->collect(std::size_t(n) * routes * latent * sizeof(B), slot, stream);
+                std::vector<void*> parts;
+                if (direct_exchange() && narrow(n)) {
+                    for (std::size_t r = 1; r < peers.size(); ++r) {
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, peers[r].replied, 0));
+                        parts.push_back(exchange->part(r));
+                    }
+                } else {
+                    parts = exchange->collect(std::size_t(n) * routes * latent * sizeof(B), slot,
+                                              stream);
+                }
+                if (in_place) {
+                    kernels::ProductRows from;
+                    from.rows[0] = products, from.rows[1] = static_cast<const B*>(parts[0]);
+                    from.cpu[0]  = static_cast<const B*>(call.products);
+                    from.cpu[1]  = static_cast<const B*>(far_call.products);
+                    from.cached[0] = call.cached_ids, from.cached[1] = far_call.cached_ids;
+                    from.ids = ids, from.first = int(ranges[1].first);
+                    kernels::combine_rows<G>(l, from, share, sum, n, routes, stream);
+                    linear(l.expand, sum, routed, hidden, latent, n);
+                    return;
+                }
                 for (std::size_t r = 1; r < peers.size(); ++r) {
                     kernels::gather_rows<G>(static_cast<const B*>(parts[r - 1]), products, ids,
                                             int(ranges[r].first), int(ranges[r].second), n, routes,
@@ -1680,10 +2140,16 @@ struct Core {
         B* tmp  = end - n * routes * (width + latent);
         B* sum  = tmp - n * latent;
         B* down = sum - n * latent;
+        // NINFER_ROUTE_FIRST: the call's routes before the mixer's kernels, not beside them.
+        static const bool before = [] {
+            const char* e = std::getenv("NINFER_ROUTE_FIRST");
+            return e && std::atoi(e) != 0;
+        }();
+        if (before) { route(l, routed, down, n); }
         CUDA_CHECK(cudaEventRecord(forked.event, stream));
         CUDA_CHECK(cudaStreamWaitEvent(side.stream, forked.event, 0));
         std::swap(stream, side.stream);
-        route(l, routed, down, n);
+        if (!before) { route(l, routed, down, n); }
         routed_experts(l, down, sum, routed, tmp, n);
         std::swap(stream, side.stream);
     }
@@ -1726,7 +2192,17 @@ struct Core {
     }
 
     // Draft step j of `seq`, whose position is in cell j; `limit` is the context after it.
-    void draft_step(Sequence& seq, int j, int limit) {
+    // NINFER_DRAFT_LEAD=1: a step's input is launched before its graph, which holds the rest: it
+    // runs while the graph starts.
+    enum class DraftPart { Whole, Input, Rest };
+    static bool draft_leads() {
+        static const bool on = [] {
+            const char* e = std::getenv("NINFER_DRAFT_LEAD");
+            return e && std::atoi(e) != 0;
+        }();
+        return on;
+    }
+    void draft_step(Sequence& seq, int j, int limit, DraftPart part_of_step = DraftPart::Whole) {
         const auto& d   = *model.mtp;
         const auto& l   = d.layer;
         B* x            = static_cast<B*>(scratch.p);
@@ -1739,9 +2215,12 @@ struct Core {
         auto* ids       = static_cast<int*>(draft_ids.p);
         auto* state     = static_cast<B*>(draft_state.p);
         const Part part = {&seq, 0, 1, {}};
-        kernels::draft_input<G>(ids + j, model.embedding, j ? state : last_hidden(seq), nullptr,
-                             d.norm_e, d.norm_h, tmp, 1, stream);
-        linear(d.linear, tmp, sum, hidden, 2 * hidden, 1);
+        if (part_of_step != DraftPart::Rest) {
+            kernels::draft_input<G>(ids + j, model.embedding, j ? state : last_hidden(seq), nullptr,
+                                 d.norm_e, d.norm_h, tmp, 1, stream);
+            linear(d.linear, tmp, sum, hidden, 2 * hidden, 1);
+        }
+        if (part_of_step == DraftPart::Input) { return; }
         const bool forked = forks(1);
         const auto routes = [&] {
             if (forked) {
@@ -1771,7 +2250,27 @@ struct Core {
         }
         kernels::residual_norm<G>(sum, y, routed, d.norm, nullptr, state, 1, stream);
         Tensor head(logits.p, DType::BF16, {vocab, 1});
-        if (d.head) {
+        if (d.head && draft_far) {
+            CUDA_CHECK(cudaEventRecord(draft_ready, stream));
+            {
+                RankBinding bind(device, 1);
+                CUDA_CHECK(cudaStreamWaitEvent(split_stream, draft_ready, 0));
+                kernels::copy_peer(state, draft_far_state.p, hidden * sizeof(B), split_stream);
+                auto scope = draft_far_space->scope();
+                Tensor part(static_cast<B*>(logits.p) + draft_first, DType::BF16,
+                            {vocab - draft_first, 1});
+                ops::linear(Tensor(draft_far_state.p, DType::BF16, {hidden, 1}), *draft_far, part,
+                            ops::LinearPolicy::AllowA8, *draft_far_space, split_stream);
+                CUDA_CHECK(cudaEventRecord(draft_done, split_stream));
+            }
+            {
+                auto scope = head_space->scope();
+                Tensor part(logits.p, DType::BF16, {draft_first, 1});
+                ops::linear(Tensor(state, DType::BF16, {hidden, 1}), *draft_near, part,
+                            ops::LinearPolicy::AllowA8, *head_space, stream);
+            }
+            CUDA_CHECK(cudaStreamWaitEvent(stream, draft_done, 0));
+        } else if (d.head) {
             auto scope = head_space->scope();
             ops::linear(Tensor(state, DType::BF16, {hidden, 1}), *d.head, head,
                         ops::LinearPolicy::AllowA8, *head_space, stream);
@@ -1784,26 +2283,175 @@ struct Core {
         ops::argmax_logprobs(head, nullptr, vocab, token, logprob, *head_space, stream);
     }
 
+    // NINFER_HEAD_SCREEN=1: the head of a narrow call by kernels::screen(), a band on each device,
+    // with the drafter's Q4_0 head as the approximation. `full` stays set until the caller says
+    // that its sampling reads only a token's largest logits (set_screened()).
+    struct Screened {
+        kernels::Screen at;
+        DeviceBuffer norms, bins, state, list, approx, full;
+        ninfer::Weight weight;
+        std::unique_ptr<WorkspaceArena> space;
+    };
+    std::array<Screened, 2> screens;
+    bool screens_ready = false, screened = false;
+    cudaEvent_t screen_ready = nullptr;
+    void plan_screen() {
+        const char* e     = std::getenv("NINFER_HEAD_SCREEN");
+        VmmRegion* region = movable_weights();
+        if (!e || !std::atoi(e) || !draft_far || !model.head.coded || !region ||
+            !region->holds(CUdeviceptr(model.head.data)) || hidden % 256 || !split_x.p) {
+            return;
+        }
+        for (int r = 0; r < 2; ++r) {
+            std::optional<RankBinding> bind;
+            if (r) { bind.emplace(device, 1); }
+            Screened& s      = screens[r];
+            s.weight         = r ? *draft_far : *draft_near;
+            const int rows   = s.weight.n;
+            const int one    = 1;
+            s.norms  = DeviceBuffer(std::size_t(rows) * 8);
+            s.bins   = DeviceBuffer(kernels::screen_tokens * kernels::screen_bins * 4);
+            s.state  = DeviceBuffer(3 * kernels::screen_tokens * 4);
+            s.list   = DeviceBuffer((2 + std::size_t(rows)) * 4);
+            s.approx = DeviceBuffer(kernels::screen_tokens * std::size_t(rows) * sizeof(B));
+            s.full   = DeviceBuffer(4);
+            CUDA_CHECK(cudaMemcpy(s.full.p, &one, 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemset(s.bins.p, 0, s.bins.bytes));
+            s.space = std::make_unique<WorkspaceArena>(ops::linear_workspace_capacity_bytes(
+                s.weight.qtype, rows, hidden, ops::LinearPolicy::AllowA8, 1, kernels::screen_tokens));
+            s.at.q4    = static_cast<const unsigned char*>(s.weight.qdata);
+            s.at.exact = model.head;
+            s.at.first = r ? draft_first : 0, s.at.rows = rows, s.at.cols = hidden, s.at.vocab = vocab;
+            s.at.norms = static_cast<float2*>(s.norms.p);
+            s.at.bins  = static_cast<int*>(s.bins.p);
+            s.at.state = static_cast<float*>(s.state.p);
+            s.at.list  = static_cast<int*>(s.list.p);
+            s.at.full  = static_cast<const int*>(s.full.p);
+            s.at.approx = static_cast<const B*>(s.approx.p);
+            kernels::screen_norms(s.at, r ? split_stream : stream);
+            CUDA_CHECK(ninfer::wait_for_stream(r ? split_stream : stream));
+        }
+        screens_ready = true;
+        std::fprintf(stderr, "Mistral 5: output head screened, %d and %d rows\n", screens[0].at.rows,
+                     screens[1].at.rows);
+    }
+    void set_screened(bool on) {
+        if (!screens_ready || on == screened) { return; }
+        const int full = !on;
+        for (auto& s : screens) {
+            CUDA_CHECK(cudaMemcpyAsync(s.full.p, &full, 4, cudaMemcpyDefault, stream));
+        }
+        screened = on;
+    }
+    void screened_head(const B* x, B* out, int n) {
+        // NINFER_SCREEN_SHARE=1: device 1 lists its rows by device 0's thresholds too.
+        static const bool shares = [] {
+            const char* e = std::getenv("NINFER_SCREEN_SHARE");
+            return e && std::atoi(e) != 0;
+        }();
+        const auto bounds = [&](Screened& s, const B* x, cudaStream_t on) {
+            auto scope = s.space->scope();
+            Tensor approx(s.approx.p, DType::BF16, {s.at.rows, n});
+            ops::linear(Tensor(const_cast<B*>(x), DType::BF16, {hidden, n}), s.weight, approx,
+                        ops::LinearPolicy::AllowA8, *s.space, on);
+            kernels::screen_bounds(s.at, x, n, on);
+        };
+        CUDA_CHECK(cudaEventRecord(split_ready, stream));
+        {
+            RankBinding bind(device, 1);
+            CUDA_CHECK(cudaStreamWaitEvent(split_stream, split_ready, 0));
+            kernels::copy_peer(x, split_x.p, std::size_t(n) * hidden * sizeof(B), split_stream);
+            bounds(screens[1], static_cast<const B*>(split_x.p), split_stream);
+        }
+        bounds(screens[0], x, stream);
+        if (shares) {
+            if (!screen_ready) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&screen_ready, cudaEventDisableTiming));
+            }
+            CUDA_CHECK(cudaEventRecord(screen_ready, stream));
+        }
+        {
+            RankBinding bind(device, 1);
+            auto at = screens[1].at;
+            if (shares) {
+                CUDA_CHECK(cudaStreamWaitEvent(split_stream, screen_ready, 0));
+                at.other = screens[0].at.state;
+            }
+            kernels::screen(at, static_cast<const B*>(split_x.p), out, n, split_stream);
+            CUDA_CHECK(cudaEventRecord(split_done, split_stream));
+        }
+        kernels::screen(screens[0].at, x, out, n, stream);
+        CUDA_CHECK(cudaStreamWaitEvent(stream, split_done, 0));
+    }
+
+    float draft_floor = 0;
     void propose(std::uint32_t slot, int anchor, int steps, int* result, float* confidence) {
+        // NINFER_STATE_DUMP=path (measurement): the first verified row's state before the head.
+        if (static std::FILE* dump = [] {
+                const char* e = std::getenv("NINFER_STATE_DUMP");
+                return e ? std::fopen(e, "wb") : nullptr;
+            }();
+            dump) {
+            std::vector<std::byte> row(hidden * sizeof(B));
+            CUDA_CHECK(cudaMemcpy(row.data(), scratch.p, row.size(), cudaMemcpyDefault));
+            std::fwrite(row.data(), 1, row.size(), dump);
+            std::fflush(dump);
+        }
         auto& seq = sequences.at(slot);
         back(seq, seq.position + std::uint32_t(steps));
         std::array<int, kSpanChunks> at{};
         for (int j = 0; j < steps; ++j) { at[j] = int(seq.position) - 1 + j; }
         auto* ids = static_cast<int*>(draft_ids.p);
-        CUDA_CHECK(cudaMemcpyAsync(ids, &anchor, sizeof(int), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(
-            cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
+        // NINFER_DRAFT_SET=1: the anchor and positions as a kernel's arguments. NINFER_DRAFT_DIRECT=1:
+        // the draft's kernels launched one by one, whose first starts before a graph's would.
+        static const bool set = [] {
+            const char* e = std::getenv("NINFER_DRAFT_SET");
+            return e && std::atoi(e) != 0;
+        }();
+        static const bool direct = [] {
+            const char* e = std::getenv("NINFER_DRAFT_DIRECT");
+            return e && std::atoi(e) != 0;
+        }();
+        if (set && steps <= 8) {
+            kernels::set_ints(ids, &anchor, 1, static_cast<int*>(position.p), at.data(), steps, stream);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(ids, &anchor, sizeof(int), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice,
+                                       stream));
+        }
+        // NINFER_DRAFT_STOP=1: no draft after the first at or below the proposals' floor, which the
+        // engine would cut (every target pass rewrites the drafter's own state).
+        static const bool stops = [] {
+            const char* e = std::getenv("NINFER_DRAFT_STOP");
+            return e && std::atoi(e) != 0;
+        }();
+        const bool each = stops && draft_floor > 0 && steps > 1;
+        auto* token     = static_cast<int*>(drafted->data());
+        auto* log       = static_cast<float*>(drafted->data()) + options.mtp_tokens;
         for (int j = 0; j < steps; ++j) {
-            if (slot < graphs.size() && std::size_t(j) < graphs[slot].draft.size()) {
+            if (!direct && slot < graphs.size() && std::size_t(j) < graphs[slot].draft.size()) {
+                if (draft_leads()) { draft_step(seq, j, at[j] + 1, DraftPart::Input); }
                 graphs[slot].draft[j].launch(stream);
             } else {
                 draft_step(seq, j, at[j] + 1);
             }
+            if (!each) { continue; }
+            CUDA_CHECK(cudaMemcpyAsync(token + j, ids + j + 1, sizeof(int), cudaMemcpyDeviceToHost,
+                                       stream));
+            CUDA_CHECK(cudaMemcpyAsync(log + j, static_cast<float*>(draft_probs.p) + j,
+                                       sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            result[j]     = token[j];
+            confidence[j] = std::exp(log[j]);
+            if (!(confidence[j] > draft_floor)) {
+                std::fill(result + j + 1, result + steps, token[j]);
+                std::fill(confidence + j + 1, confidence + steps, 0.F);
+                break;
+            }
         }
+        if (each) { return; }
         // A copy to pageable memory waits for the stream inside the driver, with the driver's lock:
         // the expert service, whose copies the graphs wait for, could then create no event.
-        auto* token = static_cast<int*>(drafted->data());
-        auto* log   = static_cast<float*>(drafted->data()) + options.mtp_tokens;
         CUDA_CHECK(
             cudaMemcpyAsync(token, ids + 1, sizeof(int) * steps, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(log, draft_probs.p, sizeof(float) * steps,
@@ -1974,7 +2622,10 @@ struct Core {
                                   x + from * hidden, tmp, count, image);
                 }
             }
-            if (kept) {
+            if (kept && screens_ready && n <= kernels::screen_tokens && m == n) {
+                screened_head(x + (outputs - kept) * hidden,
+                              static_cast<B*>(logits.p) + first * vocab, kept);
+            } else if (kept) {
                 linear(model.head, x + (outputs - kept) * hidden,
                        static_cast<B*>(logits.p) + first * vocab, vocab, hidden, kept);
             }
@@ -2048,14 +2699,26 @@ struct Core {
                 step(slot, input.first(options.prefill_chunk), 0);
             }
         }
-        CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
-                                   cudaMemcpyHostToDevice, stream));
+        static const bool set = [] { // as propose()'s
+            const char* e = std::getenv("NINFER_DRAFT_SET");
+            return e && std::atoi(e) != 0;
+        }();
+        const bool few = set && input.size() <= 8;
+        if (!few) {
+            CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
+                                       cudaMemcpyHostToDevice, stream));
+        }
         std::array<int, kSpanChunks> at{};
         for (std::uint32_t i = 0; i < kSpanChunks; ++i) {
             at[i] = int(seq.position + i * options.prefill_chunk);
         }
-        CUDA_CHECK(
-            cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
+        if (few) {
+            kernels::set_ints(static_cast<int*>(tokens.p), input.data(), int(input.size()),
+                              static_cast<int*>(position.p), at.data(), int(kSpanChunks), stream);
+        } else {
+            CUDA_CHECK(
+                cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
+        }
         const int n = int(input.size());
         if (slot < graphs.size() && !first && rows == input.size() &&
             input.size() <= graphs[slot].plain.size() &&
@@ -2520,6 +3183,7 @@ std::array<std::uint64_t, 2> Executor::lora_key(std::uint32_t slot) const {
 void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t) {
     (*impl_)([&](auto& p) {
         p.prompting = true;
+        p.set_screened(false);
         p.step(slot, input, rows);
         p.prompting = false;
     });
@@ -2537,6 +3201,7 @@ void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices length
     (*impl_)([&](auto& p) {
         auto& s       = p.sequences.at(slot);
         const auto at = s.position;
+        p.set_screened(false);
         p.copy(s.recurrence, p.branch);
         // A sealed cache's kept pages, and its edge store, which each branch finds as it was.
         if (p.sealed_kv) {
@@ -2566,6 +3231,7 @@ void Executor::forward_pieces(std::span<const Piece> pieces) {
     (*impl_)([&](auto& p) {
         std::uint32_t row = 0;
         p.prompting       = true;
+        p.set_screened(false);
         for (const auto& piece : pieces) {
             p.step(piece.sequence, piece.tokens, piece.logits ? 1 : 0, row);
             row += piece.logits;
@@ -2596,6 +3262,14 @@ void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::sp
                       confidence.data() + i * steps);
         }
     });
+}
+
+void Executor::set_draft_floor(float floor) {
+    (*impl_)([&](auto& p) { p.draft_floor = floor; });
+}
+
+void Executor::set_screened(bool on) {
+    (*impl_)([&](auto& p) { p.set_screened(on); });
 }
 
 void Executor::verify(Indices slots, Tokens input, Indices widths) {

@@ -1,3 +1,4 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 #pragma once
 
 #include "core/expert_disk.h"
@@ -266,7 +267,8 @@ public:
         const std::int32_t* cached_experts  = nullptr;
         const std::int32_t* missing_experts = nullptr;
         // With a CPU share, after await(): the CPU's products (ExpertCpuOptions::product_bytes),
-        // valid when *cpu is nonzero.
+        // valid when *cpu is nonzero. Without missing_ids the CPU's are every pair's that no
+        // cached one names, whatever *cpu.
         const void* products = nullptr;
         const std::int32_t* cpu = nullptr;
     };
@@ -284,6 +286,12 @@ public:
     [[nodiscard]] Call begin(std::size_t layer, const std::int32_t* ids, std::uint32_t pairs,
                              cudaStream_t stream, std::span<const Input> inputs = {});
     void await(cudaStream_t stream);
+    // Calls may also come on `stream`, which the caller joins to the rank's before it uses their
+    // products: a routed branch beside the layer's dense kernels.
+    void accept(cudaStream_t stream);
+    // The same for a call of `pairs` pairs that begin() took with CPU inputs: with
+    // NINFER_CPU_ZEROCOPY the waiting kernel also fetches the pairs' missing ids from the host.
+    void await_cpu(cudaStream_t stream, std::uint32_t pairs);
     // Projection-major [aliases][experts], including aliases into the same blob.
     [[nodiscard]] const void* const* tables(std::size_t layer) const;
     // The route bias `bias` toward layer `layer`'s experts in the cache or a lent bank (alias 0 of

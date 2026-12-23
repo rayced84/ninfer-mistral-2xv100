@@ -1,3 +1,4 @@
+// Modified from NInfer-all (0c54e9c) for Mistral 5 Nano on two Tesla V100: see MODIFICATIONS.md.
 #include "artifact/materializer.h"
 
 #include "artifact/framing.h"
@@ -12,6 +13,13 @@
 #include "core/vmm.h"
 
 #include <cuda_runtime.h>
+
+#if defined(__linux__)
+#    include <sys/syscall.h>
+#    include <unistd.h>
+#endif
+#include <cstdio>
+#include <cstdlib>
 
 #include <algorithm>
 #include <atomic>
@@ -1161,7 +1169,11 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         throw ArtifactError("an eviction pool backs only a single-device materialization");
     }
     out.arenas_.resize(rank_count);
-    if (options.suspendable) { out.regions_.resize(rank_count); }
+    // NINFER_WEIGHT_MOVE: the first device's weights in 2 MiB pieces that the executor can move to
+    // the second device (VmmRegion::rehome).
+    const char* move_env = std::getenv("NINFER_WEIGHT_MOVE");
+    const bool movable   = move_env && std::atoi(move_env) && !options.suspendable && device.size() > 1;
+    if (options.suspendable || movable) { out.regions_.resize(rank_count); }
     for (std::size_t rank = 0; rank < rank_count; ++rank) {
         const auto capacity = plan.device_capacity(rank);
         if (capacity > std::numeric_limits<std::size_t>::max()) {
@@ -1185,6 +1197,17 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                         static_cast<std::size_t>(capacity),
                         VmmRegion::Options{.device = device.rank(rank).device, .peers = {}});
                     out.arenas_[rank] = std::make_unique<DeviceArena>(out.regions_[rank].span());
+                } else if (movable && rank == 0) {
+                    std::vector<int> peers;
+                    for (std::size_t r = 1; r < device.size(); ++r) {
+                        peers.push_back(device.rank(r).device);
+                    }
+                    out.regions_[0] = VmmRegion(static_cast<std::size_t>(capacity),
+                                                VmmRegion::Options{.device = device.rank(0).device,
+                                                                   .peers  = std::move(peers),
+                                                                   .piece_bytes = 2ULL << 20});
+                    movable_weights() = &out.regions_[0];
+                    out.arenas_[0]    = std::make_unique<DeviceArena>(out.regions_[0].span());
                 } else {
                     out.arenas_[rank] =
                         std::make_unique<DeviceArena>(static_cast<std::size_t>(capacity));
@@ -1254,6 +1277,50 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                  piece.bytes, out.pinned_->data() + offset});
         }
     }
+#if defined(__linux__)
+    // NINFER_NUMA_SPLIT=f: the first share f of every large pinned object (an expert bank holds
+    // its experts in order) goes to NUMA node 0 and the rest to node 1, before the reads touch
+    // the pages. With --tensor-split a,b and f = a/(a+b), each device's CPU pool then reads the
+    // experts it computes from its own socket's memory.
+    if (const char* split = std::getenv("NINFER_NUMA_SPLIT"); split && out.pinned_ && !zeroed) {
+        const double share       = std::atof(split);
+        const std::uint64_t page = 4096;
+        std::byte* const base    = out.pinned_->data();
+        std::uint64_t bound[2]   = {0, 0};
+        const auto bind = [&](std::uint64_t from, std::uint64_t to, int node) {
+            from = (from + page - 1) / page * page;
+            to   = to / page * page;
+            if (to <= from) { return; }
+            unsigned long mask = 1UL << node;
+            if (syscall(SYS_mbind, base + from, to - from, 1 /* MPOL_PREFERRED */, &mask,
+                        8UL * sizeof(mask), 0UL) == 0) {
+                bound[node] += to - from;
+            }
+        };
+        const auto place = [&](std::uint64_t offset, std::uint64_t begin, std::uint64_t bytes,
+                               std::uint64_t object_bytes) {
+            if (object_bytes < (16ULL << 20) || !(share > 0 && share < 1)) { return; }
+            const auto cut = static_cast<std::uint64_t>(double(object_bytes) * share);
+            if (begin + bytes <= cut) {
+                bind(offset, offset + bytes, 0);
+            } else if (begin >= cut) {
+                bind(offset, offset + bytes, 1);
+            } else {
+                bind(offset, offset + (cut - begin), 0);
+                bind(offset + (cut - begin), offset + bytes, 1);
+            }
+        };
+        for (std::size_t i = 0; i < pinned_layout.offsets.size(); ++i) {
+            const auto& placement = plan.pinned_objects[i];
+            place(pinned_layout.offsets[i], 0, placement.bytes, placement.bytes);
+        }
+        for (const auto& [piece, offset] : pinned_layout.pieces) {
+            place(offset, piece.begin, piece.bytes, reader.geometry(piece.object).bytes);
+        }
+        std::fprintf(stderr, "NINFER_NUMA_SPLIT %.4f : noeud 0 %.1f Gio, noeud 1 %.1f Gio\n", share,
+                     double(bound[0]) / double(1ULL << 30), double(bound[1]) / double(1ULL << 30));
+    }
+#endif
     for (const auto& [piece, offset] : pinned_layout.locked) {
         if (zeroed) { break; }
         host_reads.push_back({checked_add(reader.directory().tensor(piece.object).offset,
